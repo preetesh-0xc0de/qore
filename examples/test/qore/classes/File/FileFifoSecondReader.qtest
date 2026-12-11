@@ -721,6 +721,7 @@ class FileFifoSecondReaderTest inherits QUnit::Test {
             Counter held(1);
             Counter release(1);
             if (hold) {
+                # debug-builtin-guard: skips above when hold && !exists_function("dbg_hold_fd_wait")
                 call_function("dbg_hold_fd_wait", a.getPollableDescriptor(), held, release);
             }
             hash<auto> state = startRead(path, a, read);
@@ -776,6 +777,7 @@ class FileFifoSecondReaderTest inherits QUnit::Test {
         Counter held(1);
         Counter release(1);
         if (hold) {
+            # debug-builtin-guard: skips above when hold && !exists_function("dbg_hold_file_read_start")
             call_function("dbg_hold_file_read_start", a.getPollableDescriptor(), held, release);
         }
         hash<auto> state = startRead(fifo.path, a, auto sub (File f) { return f.readLine(); });

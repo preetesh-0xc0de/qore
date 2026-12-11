@@ -105,6 +105,7 @@ class Ender {
     fix, the TID was read from the freed data of the thread (ThreadProgramData::gettid()), which MALLOC_PERTURB_ fills
     with another value, and the teardown went on without parking.
 */
+# debug-builtin-guard: teardown_case() runs only for "teardown", whose test case skips without Option::HAVE_LIBRARY_DEBUGGING
 sub teardown_case() {
     *Program p = new Program(PO_NEW_STYLE);
     p.parse(ProgramCode, "ended-thread-program-tid");

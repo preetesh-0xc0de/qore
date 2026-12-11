@@ -26,16 +26,36 @@ hashdecl DebugBuiltinInfo {
     bool method = False;
 }
 
+#! A C++ function definition in a source file
+hashdecl SourceFnInfo {
+    #! file-and-offset-qualified identifier ("file:open:name")
+    string id;
+    #! bare function name
+    string name;
+    #! enclosing C++ class/struct/namespace qualifier path (e.g. "Real" or "Ns::Real"), or ""
+    string scope;
+    #! offset of the opening "{" of the function body
+    int open;
+    #! offset of the closing "}" of the function body
+    int close;
+    #! True if the function has internal/file-local linkage (not callable from other files)
+    bool is_local;
+}
+
 #! A C++ or qpp source file for DebugBuiltinSources
 hashdecl SourceFileInfo {
     #! the text, with every character that is not ASCII replaced, so that offsets are characters
     string text;
+    #! the text with comments, string literals and character literals blanked (preserving offsets and newlines)
+    string code;
     #! the offsets of the starts of lines
     list<int> line_starts;
     #! the DEBUG-only regions: [start, end]
     list<list<int>> regions;
-    #! the starts of the C++ functions: [offset, name]
-    list<list> fns;
+    #! the C++ function definitions in order of opening brace
+    list<hash<SourceFnInfo>> fns;
+    #! the offsets of the names of the functions in their definitions
+    hash<string, bool> fn_name_offsets;
 }
 
 #! A call of a debug-only builtin that is not under a guard
@@ -72,10 +92,21 @@ class DebugBuiltinSources {
         #! a registration of a builtin function or method by name
         const Registration = "\\badd\\w*(?:Variant|Method)\\w*\\s*\\(\\s*\"(\\w+)\"";
 
-        #! the start of a C++ function definition at the start of a line that does not end with ";"; group 1 is its
-        #! name
-        const FunctionStart = "(?m)^(?!(?:return|else|if|while|for|switch|case|do|namespace|class|struct|typedef|"
-            "template|static_assert)\\b)[A-Za-z_][\\w:\\t \\*&<>,]*?\\b(\\w+)[ \\t]*\\((?![^\\n]*;[ \\t]*$)";
+        #! C++ comments, raw string literals, double-quoted string literals and character literals
+        const CppLexemes = "//[^\\n]*|/\\*[\\s\\S]*?\\*/|R\"([^\\s()\\\\]*)\\([\\s\\S]*?\\)\\1\""
+            "|\"(?:\\\\[\\s\\S]|[^\"\\\\])*\"|'(?:\\\\[\\s\\S]|[^'\\\\])*'";
+
+        #! C++ keywords that cannot be function names before "("
+        const CppNonFnKeywords = {"if": True, "while": True, "for": True, "switch": True, "catch": True,
+            "else": True, "do": True, "return": True, "sizeof": True, "alignof": True, "decltype": True,
+            "static_assert": True, "noexcept": True, "throw": True, "new": True, "delete": True, "case": True,
+            "namespace": True, "class": True, "struct": True, "union": True, "enum": True, "typedef": True,
+            "template": True, "typename": True, "requires": True, "co_await": True, "co_return": True,
+            "co_yield": True};
+
+        #! trailing qualifiers allowed between a C++ function's ")" and "{"
+        const CppTrailingQualifiers = {"const": True, "volatile": True, "mutable": True, "override": True,
+            "final": True, "noexcept": True};
 
         #! the start of a qpp declaration (a function or a method); group 1 is its name
         const QppDeclaration = "(?m)^[A-Za-z_][\\w:\\*<>, ]*?[ \\t]\\*?(?:\\w+::)?(\\w+)[ \\t]*\\([^;\\n]*$";
@@ -85,11 +116,17 @@ class DebugBuiltinSources {
         string root;
         #! file -> its text and structure
         hash<string, hash<SourceFileInfo>> files = {};
-        #! function -> registrations in code that is not DEBUG-only
+        #! file-and-offset-qualified function id -> registrations in code that is not DEBUG-only
         hash<string, list<hash<DebugBuiltinInfo>>> fn_regs = {};
+        #! file-and-offset-qualified function id -> bare name (for functions in fn_regs)
+        hash<string, string> fn_reg_names = {};
+        #! "file:name" -> all function definitions with that bare name in that file
+        hash<string, list<hash<SourceFnInfo>>> file_fns_by_name = {};
+        #! bare function name -> list of external-linkage SourceFnInfo in fn_regs
+        hash<string, list<hash<SourceFnInfo>>> external_reg_fns = {};
         #! the names registered in DEBUG-only code
         hash<string, hash<DebugBuiltinInfo>> debug_names = {};
-        #! the names registered in other code: function -> name -> True
+        #! the names registered in other code: function id ("" for file scope) -> name -> True
         hash<string, hash<string, bool>> other_names = {};
     }
 
@@ -114,7 +151,11 @@ class DebugBuiltinSources {
         }
         # the functions that are called only in DEBUG-only code (or in other such functions)
         hash<string, bool> debug_fns = {};
-        hash<string, list<list>> calls = findCalls(keys fn_regs);
+        hash<string, bool> reg_bare_names = {};
+        foreach string fn_id in (keys fn_regs) {
+            reg_bare_names{fn_reg_names{fn_id}} = True;
+        }
+        hash<string, list<list>> calls = findCalls(keys reg_bare_names);
         while (True) {
             bool changed = False;
             foreach string fn in (keys fn_regs) {
@@ -188,13 +229,14 @@ class DebugBuiltinSources {
         string text = force_encoding(
             regex_subst(ReadOnlyFile::readTextFile(root + "/" + file), "[^\\x00-\\x7f]", "?", RE_Global),
             "ISO-8859-1");
+        string code = DebugBuiltinSources::blankCpp(text);
         list<int> starts = (0,) + (map $1.offset + 1, regex_extract_detailed(text, "\n", RE_Global) ?? ());
         # the DEBUG-only regions: [start, end]
         list<list<int>> regions = ();
         # the stack of the conditions: True for a DEBUG-only branch
         list<bool> stack = ();
         *int start;
-        foreach hash<RegexMatchInfo> m in (regex_extract_detailed(text,
+        foreach hash<RegexMatchInfo> m in (regex_extract_detailed(code,
                 "(?m)^[ \\t]*#[ \\t]*(if|ifdef|ifndef|elif|else|endif)\\b([^\\n]*)", RE_Global) ?? ()) {
             bool was = inlist(True, stack);
             string directive = m.groups[0];
@@ -228,20 +270,46 @@ class DebugBuiltinSources {
                 regions += ((start, m.offset),);
             }
         }
-        # the starts of the C++ functions: [offset, name]
-        list<list> fns = map ($1.offset, $1.groups[0]), regex_extract_detailed(text, FunctionStart, RE_Global) ?? ();
-        files{file} = <SourceFileInfo>{"text": text, "line_starts": starts, "regions": regions, "fns": fns};
+        # brace-matched C++ function definitions (including indented methods)
+        hash<string, bool> fn_name_offsets = {};
+        list<hash<SourceFnInfo>> fns = DebugBuiltinSources::findFunctions(file, code, \fn_name_offsets);
+        hash<string, hash<SourceFnInfo>> fn_by_id = {};
+        foreach hash<SourceFnInfo> fn in (fns) {
+            file_fns_by_name{file + ":" + fn.name} += (fn,);
+            fn_by_id{fn.id} = fn;
+        }
+        files{file} = <SourceFileInfo>{
+            "text": text,
+            "code": code,
+            "line_starts": starts,
+            "regions": regions,
+            "fns": fns,
+            "fn_name_offsets": fn_name_offsets,
+        };
 
+        hash<string, bool> seen_ext_reg = {};
         foreach hash<RegexMatchInfo> m in (regex_extract_detailed(text, Registration, RE_Global) ?? ()) {
+            # skip registrations inside comments or strings
+            if (code.substr(m.offset, 1) == " ") {
+                continue;
+            }
             string name = m.groups[0];
             hash<DebugBuiltinInfo> reg = <DebugBuiltinInfo>{"name": name,
                 "location": sprintf("%s:%d", file, DebugBuiltinSources::lineOf(starts, m.offset)),
                 "method": (text.substr(m.offset, 64) =~ /^add\w*Method/)};
             if (DebugBuiltinSources::inRegions(regions, m.offset)) {
                 debug_names{name} = reg;
-            } else if (*string fn = DebugBuiltinSources::functionAt(fns, m.offset)) {
-                fn_regs{fn} += (reg,);
-                other_names{fn}{name} = True;
+            } else if (*string fn_id = DebugBuiltinSources::functionAt(fns, m.offset)) {
+                fn_regs{fn_id} += (reg,);
+                hash<SourceFnInfo> finfo = fn_by_id{fn_id};
+                fn_reg_names{fn_id} = finfo.name;
+                if (!finfo.is_local && !seen_ext_reg{fn_id}) {
+                    seen_ext_reg{fn_id} = True;
+                    external_reg_fns{finfo.name} += (finfo,);
+                }
+                other_names{fn_id}{name} = True;
+            } else {
+                other_names{""}{name} = True;
             }
         }
         if (file =~ /\.qpp$/) {
@@ -260,6 +328,289 @@ class DebugBuiltinSources {
                         "location": sprintf("%s:%d", file, line)};
                 }
             }
+        }
+    }
+
+    #! Blanks C++ comments, string literals and character literals while preserving offsets and newlines
+    private static string blankCpp(string text) {
+        list<string> parts = ();
+        int last = 0;
+        foreach hash<RegexMatchInfo> m in (regex_extract_detailed(text, CppLexemes, RE_Global) ?? ()) {
+            parts += text.substr(last, m.offset - last);
+            string lex = m.match;
+            string c = lex[0];
+            if (c == "\"") {
+                parts += "\"" + regex_subst(lex.substr(1, lex.size() - 2), "[^\\n]", " ", RE_Global) + "\"";
+            } else if (c == "'") {
+                parts += "'" + regex_subst(lex.substr(1, lex.size() - 2), "[^\\n]", " ", RE_Global) + "'";
+            } else {
+                parts += regex_subst(lex, "[^\\n]", " ", RE_Global);
+            }
+            last = m.offset + m.length;
+        }
+        parts += text.substr(last);
+        return force_encoding(parts.join(""), "ISO-8859-1");
+    }
+
+    #! the offset of the last non-whitespace character at or before \a k, or -1
+    private static int skipSpaceBack(string code, int k) {
+        while (k >= 0 && code.substr(k, 1) =~ /^\s$/) {
+            --k;
+        }
+        return k;
+    }
+
+    #! the start of the C++ statement/declaration preceding \a pos
+    private static int cppStmtStart(string code, int pos) {
+        return max(code.rfind(";", pos - 1), code.rfind("{", pos - 1), code.rfind("}", pos - 1)) + 1;
+    }
+
+    #! Returns {kind, name} for a C++ container block ("namespace", "anon_namespace", "type", "extern") or NOTHING
+    private static *hash<auto> containerInfo(string code, int open) {
+        int hs = DebugBuiltinSources::cppStmtStart(code, open);
+        string hdr = regex_subst(code.substr(hs, open - hs), "(?m)^[ \\t]*#[^\\n]*", "", RE_Global);
+        if (hdr =~ /\bextern\s+"[^"]*"\s*$/) {
+            return {"kind": "extern", "name": ""};
+        }
+        if (hdr =~ /(?:^|[^\w])namespace\s*$/) {
+            return {"kind": "anon_namespace", "name": ""};
+        }
+        if (*list<*string> nm = (hdr =~ x/(?:^|[^\w])namespace\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)[^{;]*$/)) {
+            return {"kind": "namespace", "name": nm[0]};
+        }
+        if (*list<*string> tm = (hdr =~ x/(?:^|[^\w])((?:class|struct|union)\b[^{;()]*)$/)) {
+            # extract the type name (last identifier before optional ":" base list or "final")
+            string tpart = regex_subst(tm[0], "\\s*:(?!:)[\\s\\S]*$", "");
+            tpart = regex_subst(tpart, "\\bfinal\\s*$", "");
+            *list<*string> tn = (tpart =~ x/([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*$/);
+            return {"kind": "type", "name": tn ? tn[0] : ""};
+        }
+    }
+
+    #! Finds brace-matched C++ function and method definitions in \a code
+    private static list<hash<SourceFnInfo>> findFunctions(string file, string code,
+            reference<hash<string, bool>> fn_name_offsets) {
+        list<list<int>> blocks = ();
+        list<int> parents = ();
+        hash<string, int> close_index = {};
+        list<int> stack = ();
+        list<int> pp_depths = ();
+        foreach hash<RegexMatchInfo> m in (regex_extract_detailed(code,
+                "(?m)^[ \\t]*#[ \\t]*(if|ifdef|ifndef|elif|else|endif)\\b|[{}]", RE_Global) ?? ()) {
+            string tok = m.match;
+            if (tok == "{") {
+                int i = blocks.size();
+                parents += stack ? stack[stack.size() - 1] : -1;
+                blocks += ((m.offset, code.size()),);
+                push stack, i;
+            } else if (tok == "}") {
+                if (stack) {
+                    int i = pop stack;
+                    blocks[i][1] = m.offset;
+                    close_index{m.offset} = i;
+                }
+            } else {
+                string dir = m.groups[0];
+                if (dir == "if" || dir == "ifdef" || dir == "ifndef") {
+                    push pp_depths, stack.size();
+                } else if (dir == "elif" || dir == "else") {
+                    if (pp_depths) {
+                        int saved = pp_depths[pp_depths.size() - 1];
+                        while (stack.size() > saved) {
+                            pop stack;
+                        }
+                    }
+                } else if (dir == "endif") {
+                    if (pp_depths) {
+                        pop pp_depths;
+                    }
+                }
+            }
+        }
+
+        hash<string, hash<auto>> container = {};
+        bool is_header = file =~ /\.h$/;
+        list<hash<SourceFnInfo>> fns = ();
+        for (int i = 0; i < blocks.size(); ++i) {
+            int open = blocks[i][0];
+            *hash<auto> ci = DebugBuiltinSources::containerInfo(code, open);
+            if (ci) {
+                container{i} = ci;
+                continue;
+            }
+            int p = parents[i];
+            if (p >= 0 && !container{p}) {
+                continue;
+            }
+            *hash<auto> parsed = DebugBuiltinSources::parseFnHeader(code, open, blocks, close_index);
+            if (!parsed) {
+                continue;
+            }
+            bool is_local = False;
+            list<string> scope_parts = ();
+            for (int a = p; a >= 0; a = parents[a]) {
+                if (container{a}.kind == "anon_namespace" || container{a}.kind == "type") {
+                    if (!is_header) {
+                        is_local = True;
+                    }
+                }
+                if (container{a}.name.val()) {
+                    unshift scope_parts, container{a}.name;
+                }
+            }
+            if (!is_header && !is_local && parsed.prefix =~ /\bstatic\b/) {
+                is_local = True;
+            }
+            if (parsed.qual.val()) {
+                scope_parts += parsed.qual;
+            }
+            fn_name_offsets{parsed.name_offset} = True;
+            fns += <SourceFnInfo>{
+                "id": sprintf("%s:%d:%s", file, open, parsed.name),
+                "name": parsed.name,
+                "scope": scope_parts.join("::"),
+                "open": open,
+                "close": blocks[i][1],
+                "is_local": is_local,
+            };
+        }
+        return fns;
+    }
+
+    #! Parses a C++ function/method header preceding \a open; returns {name, name_offset, prefix} or NOTHING
+    private static *hash<auto> parseFnHeader(string code, int open, list<list<int>> blocks,
+            hash<string, int> close_index) {
+        int k = DebugBuiltinSources::skipSpaceBack(code, open - 1);
+        while (k >= 0) {
+            string ch = code.substr(k, 1);
+            # skip trailing "&" / "&&" ref-qualifiers
+            if (ch == "&") {
+                k = DebugBuiltinSources::skipSpaceBack(code, k - 1);
+                continue;
+            }
+            # skip trailing C++ attributes [[...]]
+            if (ch == "]") {
+                int d = 0;
+                int j = k;
+                for (; j >= 0; --j) {
+                    string c = code.substr(j, 1);
+                    if (c == "]") {
+                        ++d;
+                    } else if (c == "[" && !--d) {
+                        break;
+                    }
+                }
+                if (j < 0) {
+                    return;
+                }
+                k = DebugBuiltinSources::skipSpaceBack(code, j - 1);
+                continue;
+            }
+            # skip trailing qualifiers (const, volatile, override, final, noexcept, mutable) or trailing return type
+            if (ch =~ /\w/) {
+                int s = k;
+                while (s > 0 && code.substr(s - 1, 1) =~ /\w/) {
+                    --s;
+                }
+                string word = code.substr(s, k - s + 1);
+                if (CppTrailingQualifiers{word}) {
+                    k = DebugBuiltinSources::skipSpaceBack(code, s - 1);
+                    continue;
+                }
+                # trailing return type: ") -> ReturnType {"
+                int hs = DebugBuiltinSources::cppStmtStart(code, open);
+                int arrow = code.rfind("->", k);
+                if (arrow >= hs) {
+                    k = DebugBuiltinSources::skipSpaceBack(code, arrow - 1);
+                    continue;
+                }
+                return;
+            }
+            # constructor brace-initializer: "Foo() : m{1} {"
+            if (ch == "}") {
+                *int bi = close_index{k};
+                if (!exists bi) {
+                    return;
+                }
+                int bopen = blocks[bi][0];
+                int from = max(0, bopen - 200);
+                *list<*string> im = (code.substr(from, bopen - from)
+                    =~ x/((?:\w+::)*\w+\s*(?:<[^<>()]*>)?\s*)$/);
+                if (!im) {
+                    return;
+                }
+                int full_off = bopen - im[0].size();
+                int before = DebugBuiltinSources::skipSpaceBack(code, full_off - 1);
+                string bc = before >= 0 ? code.substr(before, 1) : "";
+                if ((bc == ":" && (before == 0 || code.substr(before - 1, 1) != ":")) || bc == ",") {
+                    k = DebugBuiltinSources::skipSpaceBack(code, before - 1);
+                    continue;
+                }
+                return;
+            }
+            if (ch != ")") {
+                return;
+            }
+            # match "(" for ")"
+            int d = 0;
+            int j = k;
+            for (; j >= 0; --j) {
+                string c = code.substr(j, 1);
+                if (c == ")") {
+                    ++d;
+                } else if (c == "(" && !--d) {
+                    break;
+                }
+            }
+            if (j < 0) {
+                return;
+            }
+            int from = max(0, j - 200);
+            string pre_paren = code.substr(from, j - from);
+            *list<*string> m = (pre_paren =~ x/(?:^|[^\w:])((?:\w+::)*~?(\w+))\s*(?:<[^<>()]*>)?\s*$/);
+            if (!m) {
+                return;
+            }
+            string name = m[1];
+            # skip noexcept(...) or throw(...)
+            if (name == "noexcept" || name == "throw") {
+                int kw_off = j - (pre_paren =~ x/(\w+\s*)$/)[0].size();
+                k = DebugBuiltinSources::skipSpaceBack(code, kw_off - 1);
+                continue;
+            }
+            int full_offset = j - (pre_paren =~ x/((?:\w+::)*~?\w+\s*(?:<[^<>()]*>)?\s*)$/)[0].size();
+            int before = DebugBuiltinSources::skipSpaceBack(code, full_offset - 1);
+            string bc = before >= 0 ? code.substr(before, 1) : "";
+            # constructor member initializer list: ": base(a), member(b)"
+            if ((bc == ":" && (before == 0 || code.substr(before - 1, 1) != ":")) || bc == ",") {
+                # allow "public: Foo() {" (access specifier before constructor)
+                if (bc == ":" && code.substr(max(0, before - 12), min(before, 12))
+                        =~ /\b(?:public|private|protected)\s*$/) {
+                    # fall through as constructor
+                } else {
+                    k = DebugBuiltinSources::skipSpaceBack(code, before - 1);
+                    continue;
+                }
+            }
+            if (CppNonFnKeywords{name}) {
+                return;
+            }
+            if (bc =~ /[=(,\[\?!+\-\/%|^.]/) {
+                return;
+            }
+            int hs = DebugBuiltinSources::cppStmtStart(code, full_offset);
+            string prefix = regex_subst(code.substr(hs, full_offset - hs), "(?m)^[ \\t]*#[^\\n]*", "", RE_Global);
+            int name_offset = j - (pre_paren =~ x/(\w+\s*(?:<[^<>()]*>)?\s*)$/)[0].size();
+            string qual = "";
+            if (m[0] =~ /::/) {
+                qual = regex_subst(m[0], "::[^:]+$", "");
+            }
+            return {
+                "name": name,
+                "qual": qual,
+                "name_offset": name_offset,
+                "prefix": prefix,
+            };
         }
     }
 
@@ -291,37 +642,143 @@ class DebugBuiltinSources {
         return False;
     }
 
-    #! the C++ function that the offset is in: the last one that starts before it
-    static *string functionAt(list<list> fns, int pos) {
+    #! the innermost C++ function whose brace-matched body encloses the offset, or NOTHING
+    static *string functionAt(list<hash<SourceFnInfo>> fns, int pos) {
         *string rv;
-        foreach list f in (fns) {
-            if (f[0] > pos) {
+        foreach hash<SourceFnInfo> f in (fns) {
+            if (f.open > pos) {
                 break;
             }
-            rv = f[1];
+            if (pos <= f.close) {
+                rv = f.id;
+            }
         }
         return rv;
     }
 
-    #! Returns the calls of the given functions: function -> list of [in DEBUG-only code, the calling function]
+    #! True if an identifier occurrence at \a pos (not followed by "(") takes the function's address
+    private static bool isAddressTaken(string code, int pos) {
+        # skip optional Class:: / ns:: qualifiers directly before pos
+        int p = pos;
+        while (p >= 2 && code.substr(p - 2, 2) == "::") {
+            p -= 2;
+            while (p > 0 && code.substr(p - 1, 1) =~ /\w/) {
+                --p;
+            }
+        }
+        int b = DebugBuiltinSources::skipSpaceBack(code, p - 1);
+        if (b < 0) {
+            return False;
+        }
+        string bc = code.substr(b, 1);
+        if (bc == "&" || bc == "=" || bc == "," || bc == "(" || bc == "{" || bc == "?" || bc == ":") {
+            return True;
+        }
+        if (b >= 5 && code.substr(b - 5, 6) == "return" && (b == 5 || code.substr(b - 6, 1) !~ /\w/)) {
+            return True;
+        }
+        return False;
+    }
+
+    #! Extracts the explicit C++ qualifier immediately before \a pos (e.g. "Real" or "Ns::Real"), or ""
+    private static string callQualifier(string code, int pos) {
+        int p = pos;
+        list<string> parts = ();
+        while (p >= 2 && code.substr(p - 2, 2) == "::") {
+            p -= 2;
+            int id_end = p;
+            while (p > 0 && code.substr(p - 1, 1) =~ /\w/) {
+                --p;
+            }
+            if (p == id_end) {
+                break;
+            }
+            unshift parts, code.substr(p, id_end - p);
+        }
+        return parts.join("::");
+    }
+
+    #! True if \a fn matches the explicit call qualifier \a call_qual
+    private static bool matchesQualifier(hash<SourceFnInfo> fn, string call_qual) {
+        if (!call_qual.val()) {
+            return True;
+        }
+        return fn.scope == call_qual || fn.scope.endsWith("::" + call_qual);
+    }
+
+    #! Returns the calls and address-taken references of the given functions:
+    #! file-and-offset-qualified function id -> list of [in DEBUG-only code, the calling function id]
     private hash<string, list<list>> findCalls(list<string> names) {
         hash<string, list<list>> rv = {};
         if (!names) {
             return rv;
         }
-        string call = "\\b(" + names.join("|") + ")\\s*\\(";
+        string ref_re = "\\b(" + names.join("|") + ")\\b";
         foreach hash<auto> i in (files.pairIterator()) {
+            string file = i.key;
             hash<SourceFileInfo> f = i.value;
-            foreach hash<RegexMatchInfo> m in (regex_extract_detailed(f.text, call, RE_Global) ?? ()) {
-                int ls = f.text.rfind("\n", m.offset - 1) + 1;
-                string pre = f.text.substr(ls, m.offset - ls);
-                # a comment, a preprocessor line, or a declaration or the definition: the name follows a type
-                if (pre =~ /^\s*(\/\/|\*|\/\*|#)/
-                        || pre =~ /^\s*(?!return\b|else\b)[A-Za-z_][\w:<>\*&\s]*[\s\*&]$/) {
+            foreach hash<RegexMatchInfo> m in (regex_extract_detailed(f.code, ref_re, RE_Global) ?? ()) {
+                int pos = m.offset;
+                if (f.fn_name_offsets{pos}) {
                     continue;
                 }
-                rv{m.groups[0]} += ((DebugBuiltinSources::inRegions(f.regions, m.offset),
-                    DebugBuiltinSources::functionAt(f.fns, m.offset)),);
+                int ls = f.code.rfind("\n", pos - 1) + 1;
+                string pre = f.code.substr(ls, pos - ls);
+                if (pre =~ /^\s*#/) {
+                    continue;
+                }
+                bool is_call = False;
+                string after = f.code.substr(pos + m.length, 32);
+                if (after =~ /^\s*\(/) {
+                    # a declaration: the name follows a type
+                    if (pre =~ /^\s*(?!return\b|else\b)[A-Za-z_][\w:<>\*&\s]*[\s\*&](?:\w+::)*$/) {
+                        continue;
+                    }
+                    is_call = True;
+                } else {
+                    if (after =~ /^\s*(?:::|\.|->|:(?!:)|[-+*\/%&|^]?=(?!=))/
+                            || !DebugBuiltinSources::isAddressTaken(f.code, pos)) {
+                        continue;
+                    }
+                }
+                string name = m.groups[0];
+                string call_qual = DebugBuiltinSources::callQualifier(f.code, pos);
+                list<hash<SourceFnInfo>> local_defs = file_fns_by_name{file + ":" + name} ?? ();
+                list<string> targets = ();
+                if (local_defs) {
+                    if (call_qual.val()) {
+                        list<hash<SourceFnInfo>> matched = select local_defs,
+                            DebugBuiltinSources::matchesQualifier($1, call_qual);
+                        if (matched) {
+                            targets = map $1.id, matched, fn_regs{$1.id};
+                        } else {
+                            targets = map $1.id, (external_reg_fns{name} ?? ()),
+                                DebugBuiltinSources::matchesQualifier($1, call_qual);
+                        }
+                    } else {
+                        targets = map $1.id, local_defs, fn_regs{$1.id};
+                    }
+                } else {
+                    targets = map $1.id, (external_reg_fns{name} ?? ()),
+                        DebugBuiltinSources::matchesQualifier($1, call_qual);
+                }
+                if (!targets) {
+                    continue;
+                }
+                bool in_dbg = DebugBuiltinSources::inRegions(f.regions, pos);
+                if (!is_call) {
+                    # a function whose address is taken outside DEBUG-only code is reachable from real non-DEBUG code
+                    if (!in_dbg) {
+                        foreach string t in (targets) {
+                            rv{t} += ((False, NOTHING),);
+                        }
+                    }
+                    continue;
+                }
+                *string caller = DebugBuiltinSources::functionAt(f.fns, pos);
+                foreach string t in (targets) {
+                    rv{t} += ((in_dbg, caller),);
+                }
             }
         }
         return rv;
@@ -648,6 +1105,8 @@ class DebugBuiltinFile {
         string check_re;
         #! a negated check alone
         string neg_check_re;
+        #! per-block conditional debug aliases: enclosing block open offset (or -1) -> var -> True
+        hash<string, hash<string, bool>> scoped_aliases = {};
         #! the uses of debug-only builtins: [offset, name, kind, line if not the offset's]
         list<list> uses = ();
         #! the functions and methods whose code returns a check only (of every scanned file)
@@ -681,6 +1140,66 @@ class DebugBuiltinFile {
                 if (o =~ /^\s*(?:Qore::)?(?:Option::)?HAVE_LIBRARY_DEBUGGING\s*$/) {
                     aliases += m.groups[0];
                     break;
+                }
+            }
+        }
+        # an uninitialized variable assigned only inside an "if (HAVE_LIBRARY_DEBUGGING)" block within its scope:
+        # e.g. "*hash<auto> before; if (Option::HAVE_LIBRARY_DEBUGGING) { before = ...; } ... if (before) { ... }"
+        hash<string, bool> dbg_if_blocks = {};
+        hash<string, hash<string, bool>> scope_candidates = {};
+        for (int bi = 0; bi < blocks.size(); ++bi) {
+            list<int> b = blocks[bi];
+            *string ic = ifCondition(stmtStart(b[0]), b[0]);
+            if (!ic) {
+                continue;
+            }
+            bool is_dbg_if = False;
+            foreach string o in (DebugBuiltinFile::operands(ic, "&&")) {
+                if (o =~ /^\s*(?:Qore::)?(?:Option::)?HAVE_LIBRARY_DEBUGGING\s*$/) {
+                    is_dbg_if = True;
+                    break;
+                }
+            }
+            if (!is_dbg_if) {
+                continue;
+            }
+            dbg_if_blocks{b[0]} = True;
+            int pi = parents[bi];
+            int scope_open = pi >= 0 ? blocks[pi][0] : -1;
+            string seg = code.substr(b[0] + 1, b[1] - b[0] - 1);
+            foreach hash<RegexMatchInfo> m in (regex_extract_detailed(seg, "(?<![\\w.$])(\\w+)\\s*=(?!=)",
+                    RE_Global) ?? ()) {
+                scope_candidates{scope_open}{m.groups[0]} = True;
+            }
+        }
+        foreach hash<auto> sc in (scope_candidates.pairIterator()) {
+            int scope_open = sc.key.toInt();
+            int scope_start = scope_open >= 0 ? scope_open + 1 : 0;
+            int scope_end = scope_open >= 0 ? blocks[block_index{scope_open}][1] : code.size();
+            string scope_code = code.substr(scope_start, scope_end - scope_start);
+            foreach string v in (keys sc.value) {
+                # must have an uninitialized local declaration (initialized to NOTHING) in the same scope
+                if (!regex(scope_code, "(?:\\*[\\w:<>,* ]+|\\b(?:auto|any))\\s+" + v + "\\s*;")) {
+                    continue;
+                }
+                bool all_guarded = True;
+                foreach hash<RegexMatchInfo> m in (regex_extract_detailed(scope_code, "(?<![\\w.$])" + v + "\\s*=(?!=)",
+                        RE_Global) ?? ()) {
+                    int abs_pos = scope_start + m.offset;
+                    bool in_dbg_if = False;
+                    for (int bi = innermost(abs_pos); bi >= 0; bi = parents[bi]) {
+                        if (dbg_if_blocks{blocks[bi][0]}) {
+                            in_dbg_if = True;
+                            break;
+                        }
+                    }
+                    if (!in_dbg_if) {
+                        all_guarded = False;
+                        break;
+                    }
+                }
+                if (all_guarded) {
+                    scoped_aliases{scope_open}{v} = True;
                 }
             }
         }
@@ -1287,10 +1806,23 @@ class DebugBuiltinFile {
     }
 
     #! True if the condition is true only in a debug build: one of its operands joined by "&&" is a check
-    private bool checks(string cond) {
+    private bool checks(string cond, *int pos) {
         foreach string o in (DebugBuiltinFile::operands(cond, "&&")) {
             if (regex(o, check_re)) {
                 return True;
+            }
+            if (exists pos && scoped_aliases) {
+                if (*list<*string> vm = (o =~ x/^\s*\(?\s*(\w+)\s*\)?\s*$/)) {
+                    string v = vm[0];
+                    if (scoped_aliases{"-1"}{v}) {
+                        return True;
+                    }
+                    for (int bi = innermost(pos); bi >= 0; bi = parents[bi]) {
+                        if (scoped_aliases{blocks[bi][0]}{v}) {
+                            return True;
+                        }
+                    }
+                }
             }
         }
         return False;
@@ -1360,10 +1892,15 @@ class DebugBuiltinFile {
             }
         }
         if (use_helpers) {
-            foreach hash<RegexMatchInfo> m in (regex_extract_detailed(seg, "(?<![\\w.])(\\w+)\\s*\\(", RE_Global)
+            foreach hash<RegexMatchInfo> m in (regex_extract_detailed(seg, "(?<![\\w.\\\\])(\\w+)\\s*\\(", RE_Global)
                     ?? ()) {
-                # not the name of a definition
-                if (!def_name_offsets{start + m.offset} && isHelper(m.groups[0]) && atLevel(start + m.offset, level)) {
+                int pos = start + m.offset;
+                # not the name of a definition, a call reference (\fn() or \Class::fn()), or a background call
+                if (def_name_offsets{pos}
+                        || code.substr(max(0, pos - 120), min(pos, 120)) =~ /(?:\\|\bbackground\s+)(?:\w*::)*$/) {
+                    continue;
+                }
+                if (isHelper(m.groups[0]) && atLevel(pos, level)) {
                     return True;
                 }
             }
@@ -1401,7 +1938,7 @@ class DebugBuiltinFile {
                 return "try";
             }
             *string ic = ifCondition(stmtStart(o), o);
-            if (ic && checks(ic)) {
+            if (ic && checks(ic, o)) {
                 return "if";
             }
             *list<*string> em = (before =~ x/(\})\s*else\s*$/);
@@ -1809,6 +2346,152 @@ class DebugBuiltinGuardsTest inherits QUnit::Test {
         assertEq(("sample_hidden", "sample_if_defined", "sample_ifdef", "sample_qpp"), sort(keys names));
         assertEq("lib/debug.cpp:2", names.sample_hidden.location, "registered in a function called only under DEBUG");
         assertEq("modules/m/src/m.qpp:3", names.sample_qpp.location);
+
+        # 1. Indented inline struct/class methods and brace-matched function boundaries (qore#9239):
+        #    a preceding non-DEBUG helper or unit test does not absorb a following indented DEBUG-only method,
+        #    and a preceding DEBUG-only helper does not absorb a following indented real method
+        {
+            TmpDir tmp2("debug-builtin-guards-indented-");
+            string r2 = tmp2.path;
+            mkdir(r2 + "/lib");
+            File f2();
+            f2.open2(r2 + "/lib/indented.cpp", O_CREAT | O_WRONLY | O_TRUNC);
+            f2.write("static void unit_test_helper() {\n"
+                "    int x = 1;\n"
+                "}\n"
+                "struct DebugRegistrar {\n"
+                "    static void registerDebug(QoreNamespace& ns) {\n"
+                "        ns.addBuiltinVariant(\"sample_indented_dbg\", f, QCF_NO_FLAGS);\n"
+                "    }\n"
+                "};\n"
+                "static void dbg_only_preceding(QoreNamespace& ns) {\n"
+                "    ns.addBuiltinVariant(\"sample_preceding_dbg\", f, QCF_NO_FLAGS);\n"
+                "}\n"
+                "class RealRegistrar {\n"
+                "public:\n"
+                "    static void registerReal(QoreNamespace& ns) {\n"
+                "        ns.addBuiltinVariant(\"sample_indented_real\", f, QCF_NO_FLAGS);\n"
+                "    }\n"
+                "};\n"
+                "void init_all(QoreNamespace& ns) {\n"
+                "    unit_test_helper();\n"
+                "    RealRegistrar::registerReal(ns);\n"
+                "#ifdef DEBUG\n"
+                "    DebugRegistrar::registerDebug(ns);\n"
+                "    dbg_only_preceding(ns);\n"
+                "#endif\n"
+                "}\n");
+            f2.close();
+            hash<string, hash<DebugBuiltinInfo>> n2 = new DebugBuiltinSources(r2).get();
+            assertEq(("sample_indented_dbg", "sample_preceding_dbg"), sort(keys n2),
+                "indented struct/class methods use brace-matched boundaries");
+            assertEq("lib/indented.cpp:6", n2.sample_indented_dbg.location);
+        }
+
+        # 2. Function-pointer / address-taken reachability (qore#9239):
+        #    a real setup function whose address is taken in non-DEBUG code is reachable even if also called under DEBUG
+        {
+            TmpDir tmp3("debug-builtin-guards-fnptr-");
+            string r3 = tmp3.path;
+            mkdir(r3 + "/lib");
+            File f3();
+            f3.open2(r3 + "/lib/fnptr.cpp", O_CREAT | O_WRONLY | O_TRUNC);
+            f3.write("static void real_via_addr(QoreNamespace& ns) {\n"
+                "    ns.addBuiltinVariant(\"sample_real_addr\", f, QCF_NO_FLAGS);\n"
+                "}\n"
+                "static void real_via_table(QoreNamespace& ns) {\n"
+                "    ns.addBuiltinVariant(\"sample_real_table\", f, QCF_NO_FLAGS);\n"
+                "}\n"
+                "static void dbg_only_fn(QoreNamespace& ns) {\n"
+                "    ns.addBuiltinVariant(\"sample_dbg_only\", f, QCF_NO_FLAGS);\n"
+                "}\n"
+                "typedef void (*InitFn)(QoreNamespace&);\n"
+                "static const InitFn init_table[] = {\n"
+                "    real_via_table,\n"
+                "};\n"
+                "void register_all(QoreNamespace& ns) {\n"
+                "    register_init(&real_via_addr);\n"
+                "#ifdef DEBUG\n"
+                "    real_via_addr(ns);\n"
+                "    real_via_table(ns);\n"
+                "    dbg_only_fn(ns);\n"
+                "#endif\n"
+                "}\n");
+            f3.close();
+            hash<string, hash<DebugBuiltinInfo>> n3 = new DebugBuiltinSources(r3).get();
+            assertEq(("sample_dbg_only",), sort(keys n3),
+                "functions whose address is taken in non-DEBUG code are reachable");
+        }
+
+        # 3. Cross-file bare-name collisions (qore#9239):
+        #    file-local functions or unit-test helpers in one file do not collide with same-named functions in another
+        {
+            TmpDir tmp4("debug-builtin-guards-crossfile-");
+            string r4 = tmp4.path;
+            mkdir(r4 + "/lib");
+            File f4();
+            f4.open2(r4 + "/lib/real_mod.cpp", O_CREAT | O_WRONLY | O_TRUNC);
+            f4.write("void setup_hooks(QoreNamespace& ns) {\n"
+                "    ns.addBuiltinVariant(\"sample_real_cross\", f, QCF_NO_FLAGS);\n"
+                "}\n"
+                "static void shared_init(QoreNamespace& ns) {\n"
+                "    ns.addBuiltinVariant(\"sample_dbg_cross\", f, QCF_NO_FLAGS);\n"
+                "}\n"
+                "void run_real_mod(QoreNamespace& ns) {\n"
+                "#ifdef DEBUG\n"
+                "    shared_init(ns);\n"
+                "#endif\n"
+                "}\n");
+            f4.close();
+            f4.open2(r4 + "/lib/other_mod.cpp", O_CREAT | O_WRONLY | O_TRUNC);
+            f4.write("static void setup_hooks() {\n"
+                "    int x = 1;\n"
+                "}\n"
+                "static void shared_init(QoreNamespace& ns) {\n"
+                "    ns.addBuiltinVariant(\"sample_real_other\", f, QCF_NO_FLAGS);\n"
+                "}\n"
+                "void run_other_mod(QoreNamespace& ns) {\n"
+                "    shared_init(ns);\n"
+                "#ifdef DEBUG\n"
+                "    setup_hooks();\n"
+                "#endif\n"
+                "}\n");
+            f4.close();
+            hash<string, hash<DebugBuiltinInfo>> n4 = new DebugBuiltinSources(r4).get();
+            assertEq(("sample_dbg_cross",), sort(keys n4),
+                "same-named functions in different files do not collide");
+            assertEq("lib/real_mod.cpp:5", n4.sample_dbg_cross.location);
+        }
+
+        # 4. Same-file struct/class methods sharing a bare name (Real::init vs Dbg::init) do not collide (qore#9239)
+        {
+            TmpDir tmp5("debug-builtin-guards-samefile-");
+            string r5 = tmp5.path;
+            mkdir(r5 + "/lib");
+            File f5();
+            f5.open2(r5 + "/lib/samefile.cpp", O_CREAT | O_WRONLY | O_TRUNC);
+            f5.write("struct Real {\n"
+                "    static void init(QoreNamespace& ns) {\n"
+                "        ns.addBuiltinVariant(\"sample_samefile_real\", f, QCF_NO_FLAGS);\n"
+                "    }\n"
+                "};\n"
+                "struct Dbg {\n"
+                "    static void init(QoreNamespace& ns) {\n"
+                "        ns.addBuiltinVariant(\"sample_samefile_dbg\", f, QCF_NO_FLAGS);\n"
+                "    }\n"
+                "};\n"
+                "void init_samefile(QoreNamespace& ns) {\n"
+                "    Real::init(ns);\n"
+                "#ifdef DEBUG\n"
+                "    Dbg::init(ns);\n"
+                "#endif\n"
+                "}\n");
+            f5.close();
+            hash<string, hash<DebugBuiltinInfo>> n5 = new DebugBuiltinSources(r5).get();
+            assertEq(("sample_samefile_dbg",), sort(keys n5),
+                "same-file struct/class methods with the same bare name do not collide");
+            assertEq("lib/samefile.cpp:8", n5.sample_samefile_dbg.location);
+        }
     }
 
     #! scans a sample test tree; returns "file:line name kind" for each call reported
@@ -2507,6 +3190,70 @@ class DebugBuiltinGuardsTest inherits QUnit::Test {
             "p/other/run.q":
                 "%modern\n"
                 "call_function(\"dbg_y\");\n",
+        }));
+
+        # registering a skipping test case in constructor() via call reference (\peerTest(), \T::qualPeerTest())
+        # must not mark subsequently registered test cases as guarded (qore#9152 / qore#9239)
+        assertEq((
+            "order.qtest:17 dbg_y name",
+            "order.qtest:25 dbg_x name",
+        ), scanSample({
+            "order.qtest":
+                "%modern\n"
+                "class T inherits QUnit::Test {\n"
+                "    constructor() : QUnit::Test(\"T\", \"1.0\") {\n"
+                "        addTestCase(\"peer test\", \\peerTest());\n"
+                "        addTestCase(\"handshake window test\", \\handshakeWindowTest());\n"
+                "        addTestCase(\"qualified peer test\", \\T::qualPeerTest());\n"
+                "        addTestCase(\"after qualified\", \\afterQualTest());\n"
+                "        set_return_value(main());\n"
+                "    }\n"
+                "    peerTest() {\n"
+                "        if (!Option::HAVE_LIBRARY_DEBUGGING) {\n"
+                "            testSkip(\"needs a debug build\");\n"
+                "        }\n"
+                "        call_function(\"dbg_x\");\n"
+                "    }\n"
+                "    handshakeWindowTest() {\n"
+                "        call_function(\"dbg_y\");\n"
+                "    }\n"
+                "    static qualPeerTest() {\n"
+                "        if (!Option::HAVE_LIBRARY_DEBUGGING) {\n"
+                "            testSkip(\"needs a debug build\");\n"
+                "        }\n"
+                "    }\n"
+                "    afterQualTest() {\n"
+                "        call_function(\"dbg_x\");\n"
+                "    }\n"
+                "}\n",
+        }));
+
+        # an uninitialized variable assigned only inside "if (Option::HAVE_LIBRARY_DEBUGGING)" guards later "if (var)"
+        # blocks in the same scope, while one also assigned outside a debug check does not (qore#9239)
+        assertEq(("cond_alias.qtest:19 dbg_y name",), scanSample({
+            "cond_alias.qtest":
+                "%modern\n"
+                "sub ok() {\n"
+                "    *hash<auto> before;\n"
+                "    if (Option::HAVE_LIBRARY_DEBUGGING) {\n"
+                "        before = call_function(\"dbg_x\");\n"
+                "    }\n"
+                "    if (before) {\n"
+                "        call_function(\"dbg_x\");\n"
+                "    }\n"
+                "}\n"
+                "sub bad() {\n"
+                "    *hash<auto> other;\n"
+                "    if (Option::HAVE_LIBRARY_DEBUGGING) {\n"
+                "        other = call_function(\"dbg_x\");\n"
+                "    } else {\n"
+                "        other = {\"a\": 1};\n"
+                "    }\n"
+                "    if (other) {\n"
+                "        call_function(\"dbg_y\");\n"
+                "    }\n"
+                "}\n"
+                "ok(); bad();\n",
         }));
     }
 

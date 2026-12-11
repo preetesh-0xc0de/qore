@@ -419,7 +419,7 @@ class HttpServerStopInRequestTest inherits QUnit::Test {
         if (drain) {
             getOrExit(progress.drain, "the start of the drain of the stop in the other thread");
         } else {
-            # called by name: the function exists only in a debug build of the library
+            # debug-builtin-guard: skips above when !drain && !Option::HAVE_LIBRARY_DEBUGGING
             assertTrue(call_function("dbg_async_io_wait_flush_blocked", HangTimeout),
                 "the stop in the other thread waits for the inline request's callback in a flush");
         }

@@ -46,6 +46,7 @@ class HeldBodyHandler inherits AbstractHttpRequestHandler {
     }
 
     hash<HttpResponseInfo> handleRequest(hash<auto> cx, hash<auto> hdr, *data body) {
+        # debug-builtin-guard: hold is True only in test cases that skip without Option::HAVE_LIBRARY_DEBUGGING
         if (hold && cx.raw_path != "/healthy") {
             hash<auto> hi = cx."header-info";
             if (hi.http3) {

@@ -407,6 +407,7 @@ string sub fdp_create_locked(string root, string name, string data) {
             testSkip("unnamed files are supported, and simulating their absence needs a debug build of the library");
         }
         if (supported) {
+            # debug-builtin-guard: skips above when supported && !Option::HAVE_LIBRARY_DEBUGGING
             call_function("dbg_file_unnamed_mode", 2);
         }
         string path = create_only + DirSep + "f";

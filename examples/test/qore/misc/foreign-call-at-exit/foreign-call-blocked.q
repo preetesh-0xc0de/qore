@@ -4,7 +4,7 @@
 # waits for it at most the bound that the first argument gives (in ms, default: the default bound), then ends
 *string bound = ARGV[0];
 if (bound) {
-    # called by name, so that a library without the function runs the script with the default bound
+    # debug-builtin-guard: bound is passed only by test cases that skip without Option::HAVE_LIBRARY_DEBUGGING
     call_function("dbg_set_process_end_foreign_wait", bound.toInt());
 }
 Queue q();
